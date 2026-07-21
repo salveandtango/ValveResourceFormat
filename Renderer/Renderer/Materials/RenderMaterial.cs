@@ -79,6 +79,12 @@ namespace ValveResourceFormat.Renderer.Materials
     public class RenderMaterial
     {
         /// <summary>
+        /// Gets or sets whether material sort offsets use a stable content-derived value instead of process randomness.
+        /// Intended for reproducible offline captures; interactive rendering keeps randomized ordering by default.
+        /// </summary>
+        public static bool UseDeterministicSortIds { get; set; }
+
+        /// <summary>
         /// First non-reserved texture unit. Material (per-draw) textures bind here and above so the
         /// globally bound <see cref="ReservedTextureSlots"/> textures stay intact.
         /// </summary>
@@ -205,7 +211,27 @@ namespace ValveResourceFormat.Renderer.Materials
 
         /// <summary>The sort ID range allocated per unique shader program, used to group draw calls by shader while preserving random ordering within a group.</summary>
         public const int PerShaderSortIdRange = 10_000;
-        private int GetSortId() => Shader.Program * PerShaderSortIdRange + Random.Shared.Next(1, 9999);
+        private int GetSortId()
+        {
+            var offset = UseDeterministicSortIds
+                ? StableSortOffset(Material.Name ?? Shader.Name)
+                : Random.Shared.Next(1, 9999);
+            return Shader.Program * PerShaderSortIdRange + offset;
+        }
+
+        private static int StableSortOffset(string value)
+        {
+            const uint fnvOffsetBasis = 2166136261;
+            const uint fnvPrime = 16777619;
+            var hash = fnvOffsetBasis;
+            foreach (var character in value)
+            {
+                hash ^= character;
+                hash *= fnvPrime;
+            }
+
+            return 1 + (int)(hash % 9998);
+        }
 
         static readonly string[] TranslucentShaders =
         [

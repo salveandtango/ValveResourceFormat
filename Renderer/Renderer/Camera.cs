@@ -73,6 +73,18 @@ namespace ValveResourceFormat.Renderer
         public float AspectRatio { get; private set; }
 
         /// <summary>
+        /// Gets whether the camera is using an explicit orthographic projection.
+        /// </summary>
+        public bool IsOrthographic { get; private set; }
+
+        private float orthographicLeft;
+        private float orthographicRight;
+        private float orthographicBottom;
+        private float orthographicTop;
+        private float orthographicNear;
+        private float orthographicFar;
+
+        /// <summary>
         /// Initializes a new camera with a default position and 16:9 viewport.
         /// </summary>
         /// <param name="rendererContext">Renderer context used to read field-of-view settings.</param>
@@ -171,7 +183,71 @@ namespace ValveResourceFormat.Renderer
         /// </summary>
         public void CreateProjectionMatrix()
         {
-            ProjectionMatrix = CreatePerspectiveFieldOfView_ReverseZ(GetFOV(), AspectRatio, 1.0f);
+            ProjectionMatrix = IsOrthographic
+                ? Matrix4x4.CreateOrthographicOffCenter(
+                    orthographicLeft,
+                    orthographicRight,
+                    orthographicBottom,
+                    orthographicTop,
+                    orthographicFar,
+                    orthographicNear)
+                : CreatePerspectiveFieldOfView_ReverseZ(GetFOV(), AspectRatio, 1.0f);
+        }
+
+        /// <summary>
+        /// Selects an explicit reverse-Z orthographic projection. Bounds are in
+        /// camera-view units and remain fixed when the viewport is resized.
+        /// </summary>
+        public void SetOrthographicProjection(
+            float left,
+            float right,
+            float bottom,
+            float top,
+            float nearPlaneDistance,
+            float farPlaneDistance)
+        {
+            if (!float.IsFinite(left)
+                || !float.IsFinite(right)
+                || !float.IsFinite(bottom)
+                || !float.IsFinite(top)
+                || !float.IsFinite(nearPlaneDistance)
+                || !float.IsFinite(farPlaneDistance))
+            {
+                throw new ArgumentOutOfRangeException(nameof(left), "Orthographic bounds must be finite.");
+            }
+
+            if (right <= left || top <= bottom)
+            {
+                throw new ArgumentOutOfRangeException(nameof(right), "Orthographic bounds must have positive area.");
+            }
+
+            if (nearPlaneDistance <= 0 || farPlaneDistance <= nearPlaneDistance)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(nearPlaneDistance),
+                    "The far plane must be greater than a positive near plane.");
+            }
+
+            orthographicLeft = left;
+            orthographicRight = right;
+            orthographicBottom = bottom;
+            orthographicTop = top;
+            orthographicNear = nearPlaneDistance;
+            orthographicFar = farPlaneDistance;
+            IsOrthographic = true;
+
+            CreateProjectionMatrix();
+            RecalculateMatrices();
+        }
+
+        /// <summary>
+        /// Restores the camera's default reverse-Z perspective projection.
+        /// </summary>
+        public void UsePerspectiveProjection()
+        {
+            IsOrthographic = false;
+            CreateProjectionMatrix();
+            RecalculateMatrices();
         }
 
         /// <inheritdoc cref="Matrix4x4.CreatePerspectiveFieldOfView"/>
@@ -203,6 +279,13 @@ namespace ValveResourceFormat.Renderer
             Pitch = fromOther.Pitch;
             Yaw = fromOther.Yaw;
             Roll = fromOther.Roll;
+            IsOrthographic = fromOther.IsOrthographic;
+            orthographicLeft = fromOther.orthographicLeft;
+            orthographicRight = fromOther.orthographicRight;
+            orthographicBottom = fromOther.orthographicBottom;
+            orthographicTop = fromOther.orthographicTop;
+            orthographicNear = fromOther.orthographicNear;
+            orthographicFar = fromOther.orthographicFar;
             ProjectionMatrix = fromOther.ProjectionMatrix;
             CameraViewMatrix = fromOther.CameraViewMatrix;
             ViewProjectionMatrix = fromOther.ViewProjectionMatrix;

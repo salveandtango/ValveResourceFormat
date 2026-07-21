@@ -28,6 +28,10 @@ namespace ValveResourceFormat.Renderer.PostProcess
         public bool Enabled { get; set; } = true;
         /// <summary>Gets or sets a value indicating whether color correction LUT application is active.</summary>
         public bool ColorCorrectionEnabled { get; set; } = true;
+        /// <summary>Gets or sets whether blue-noise dithering is applied during tonemapping.</summary>
+        public bool DitheringEnabled { get; set; } = true;
+        /// <summary>Gets or sets whether scene-authored bloom is applied.</summary>
+        public bool BloomEnabled { get; set; } = true;
         /// <summary>Gets or sets a value indicating whether any scene objects require outline rendering this frame.</summary>
         public bool HasOutlineObjects { get; set; }
 
@@ -114,11 +118,15 @@ namespace ValveResourceFormat.Renderer.PostProcess
 
         private void SetPostProcessUniforms(Shader shader, TonemapSettings TonemapSettings)
         {
-            // Randomize dither offset every frame
-            var ditherOffset = new Vector2(random.NextSingle(), random.NextSingle());
+            // Randomize dither offset every frame unless a deterministic capture disables dithering.
+            var ditherOffset = DitheringEnabled
+                ? new Vector2(random.NextSingle(), random.NextSingle())
+                : Vector2.Zero;
 
             // Dither by one 255th of frame color originally. Modified to be twice that, because it looks better.
-            shader.SetUniform4("g_vBlueNoiseDitherParams", new Vector4(ditherOffset, 1.0f / 256.0f, 2.0f / 255.0f));
+            shader.SetUniform4(
+                "g_vBlueNoiseDitherParams",
+                new Vector4(ditherOffset, 1.0f / 256.0f, DitheringEnabled ? 2.0f / 255.0f : 0.0f));
 
             shader.SetUniform1("g_flExposureBiasScaleFactor", MathF.Pow(2.0f, TonemapSettings.ExposureBias));
             shader.SetUniform1("g_flShoulderStrength", TonemapSettings.ShoulderStrength);
@@ -179,9 +187,10 @@ namespace ValveResourceFormat.Renderer.PostProcess
             {
                 colorBufferDraw.Bind(FramebufferTarget.DrawFramebuffer);
 
-                var postProcessShader = State.HasBloom == true ? shaderPostProcessBloom : shaderPostProcess;
+                var useBloom = BloomEnabled && State.HasBloom;
+                var postProcessShader = useBloom ? shaderPostProcessBloom : shaderPostProcess;
 
-                if (State.HasBloom)
+                if (useBloom)
                 {
                     Bloom.Render(resolvedScene);
                 }
@@ -194,7 +203,7 @@ namespace ValveResourceFormat.Renderer.PostProcess
                 postProcessShader.SetTexture(1, "g_tColorCorrectionLUT", State.ColorCorrectionLUT ?? RendererContext.MaterialLoader.GetErrorTexture()); // todo: error postprocess texture
                 postProcessShader.SetTexture(2, "g_tBlueNoise", BlueNoise);
 
-                if (State.HasBloom)
+                if (useBloom)
                 {
                     postProcessShader.SetTexture(4, "g_tBloom", Bloom.AccumulationResult);
                     // these seem to all be needed at once due to transitions between post process volumes, we don't do that yet
