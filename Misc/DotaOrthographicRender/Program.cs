@@ -12,6 +12,7 @@ using ValveResourceFormat.IO;
 using ValveResourceFormat.MapFormats;
 using ValveResourceFormat.Renderer;
 using ValveResourceFormat.Renderer.Materials;
+using ValveResourceFormat.Renderer.SceneNodes;
 using ValveResourceFormat.Renderer.Utils;
 using ValveResourceFormat.Renderer.World;
 using ValveResourceFormat.Serialization.KeyValues;
@@ -33,6 +34,8 @@ internal sealed record RenderRequest(
     int WarmupFrames,
     float Exposure,
     int MsaaSamples,
+    int MaxTextureSize,
+    bool ForceHighestLod,
     bool ShowWindow);
 
 internal sealed record ResolvedRender(
@@ -51,6 +54,22 @@ internal sealed record ResolvedRender(
     public float SpanY => Top - Bottom;
 }
 
+// These DTOs are instantiated by System.Text.Json through reflection.
+#pragma warning disable CA1812
+internal sealed record BatchRenderEntry(
+    string OutputPath,
+    int PixelWidth,
+    int PixelHeight,
+    float CenterX,
+    float CenterY,
+    float SpanX,
+    float SpanY);
+
+internal sealed record BatchRenderDocument(
+    string SchemaVersion,
+    List<BatchRenderEntry> Requests);
+#pragma warning restore CA1812
+
 internal sealed class DotaOrthographicWindow : GameWindow
 {
     private static readonly JsonSerializerOptions ManifestJsonOptions = new()
@@ -58,30 +77,41 @@ internal sealed class DotaOrthographicWindow : GameWindow
         WriteIndented = true,
     };
 
-    private readonly ResolvedRender options;
+    private readonly IReadOnlyList<ResolvedRender> renderQueue;
+    private int renderIndex;
+    private ResolvedRender Options => renderQueue[renderIndex];
     private readonly ILoggerFactory loggerFactory;
     private readonly RendererContext rendererContext;
     private ValveResourceFormat.Renderer.Renderer? sceneRenderer;
     private Framebuffer? hdrFramebuffer;
     private Framebuffer? outputFramebuffer;
+    private int framebufferWidth;
+    private int framebufferHeight;
     private TextRenderer? textRenderer;
     private int renderedFrames;
     private bool captured;
     private int finiteNodeCount;
     private int nonFiniteNodeCount;
     private int suppressedNodeCount;
+    private int forcedHighestLodModelCount;
+    private int gpuMaxTextureSize;
     private readonly Dictionary<string, int> suppressedLayers = new(StringComparer.Ordinal);
     private readonly List<object> landmarkEntities = [];
     private Vector3 finiteSceneMin = new(float.PositiveInfinity);
     private Vector3 finiteSceneMax = new(float.NegativeInfinity);
 
     public DotaOrthographicWindow(
-        ResolvedRender options,
+        IReadOnlyList<ResolvedRender> renderQueue,
         GameWindowSettings gameWindowSettings,
         NativeWindowSettings nativeWindowSettings)
         : base(gameWindowSettings, nativeWindowSettings)
     {
-        this.options = options;
+        if (renderQueue.Count == 0)
+        {
+            throw new ArgumentException("At least one render request is required.", nameof(renderQueue));
+        }
+
+        this.renderQueue = renderQueue;
 
         loggerFactory = LoggerFactory.Create(builder =>
         {
@@ -92,8 +122,8 @@ internal sealed class DotaOrthographicWindow : GameWindow
 
 #pragma warning disable CA2000 // Ownership is transferred to RendererContext through GameFileLoader.
         var vpk = new Package();
-        vpk.Read(options.Request.VpkPath);
-        var fileLoader = new GameFileLoader(vpk, options.Request.VpkPath);
+        vpk.Read(Options.Request.VpkPath);
+        var fileLoader = new GameFileLoader(vpk, Options.Request.VpkPath);
 #pragma warning restore CA2000
 
         rendererContext = new RendererContext(fileLoader, logger)
@@ -108,35 +138,23 @@ internal sealed class DotaOrthographicWindow : GameWindow
 
         GLEnvironment.Initialize(rendererContext.Logger);
         GLEnvironment.SetDefaultRenderState();
-        GL.Viewport(0, 0, options.PixelWidth, options.PixelHeight);
+
+        gpuMaxTextureSize = GL.GetInteger(GetPName.MaxTextureSize);
+        if (Options.Request.MaxTextureSize > gpuMaxTextureSize)
+        {
+            throw new InvalidOperationException(
+                $"Requested texture size {Options.Request.MaxTextureSize} exceeds GPU limit {gpuMaxTextureSize}.");
+        }
+        rendererContext.MaxTextureSize = Options.Request.MaxTextureSize;
 
         sceneRenderer = new ValveResourceFormat.Renderer.Renderer(rendererContext);
         textRenderer = new TextRenderer(rendererContext, sceneRenderer.Camera);
         textRenderer.Load();
-
-        hdrFramebuffer = Framebuffer.Prepare(
-            "DotaOrthographicHDR",
-            options.PixelWidth,
-            options.PixelHeight,
-            options.Request.MsaaSamples,
-            new(PixelInternalFormat.Rgba32f, PixelFormat.Rgba, PixelType.Float),
-            Framebuffer.DepthAttachmentFormat.Depth32FStencil8);
-        hdrFramebuffer.Initialize();
-        hdrFramebuffer.CheckStatus_ThrowIfIncomplete();
-
-        outputFramebuffer = Framebuffer.Prepare(
-            "DotaOrthographicOutput",
-            options.PixelWidth,
-            options.PixelHeight,
-            0,
-            new(PixelInternalFormat.Rgba8, PixelFormat.Rgba, PixelType.UnsignedByte),
-            null);
-        outputFramebuffer.Initialize();
-        outputFramebuffer.CheckStatus_ThrowIfIncomplete();
+        PrepareFramebuffers();
 
         sceneRenderer.Initialize();
         sceneRenderer.MainFramebuffer = hdrFramebuffer;
-        sceneRenderer.Postprocess.Load(hdrFramebuffer.NumSamples);
+        sceneRenderer.Postprocess.Load(Options.Request.MsaaSamples);
         sceneRenderer.LoadRendererResources();
 
         var vpk = rendererContext.FileLoader.CurrentPackage
@@ -153,6 +171,11 @@ internal sealed class DotaOrthographicWindow : GameWindow
         sceneRenderer.SkyboxScene = loadedMap.SkyboxScene;
         sceneRenderer.Skybox2D = loadedMap.Skybox2D;
 
+        if (Options.Request.ForceHighestLod)
+        {
+            FreezeHighestModelLods();
+        }
+
         ExtractLandmarkEntities(loadedMap);
         SuppressNonBasemapLayers();
         sceneRenderer.Scene.FogEnabled = false;
@@ -160,38 +183,97 @@ internal sealed class DotaOrthographicWindow : GameWindow
         sceneRenderer.Scene.EnableOcclusionCulling = false;
         sceneRenderer.Scene.EnableCompaction = false;
         sceneRenderer.Scene.LightingInfo.EnableDynamicShadows = false;
+        // Tile-local frustum queries can drop scene aggregates whose bounds do not
+        // cover every fragment they render. That makes the same world pixel differ
+        // across overlapping projections. Use one invariant all-scene draw set;
+        // the orthographic projection still clips pixels to the requested canvas.
+        sceneRenderer.LockedCullFrustum = Frustum.CreateEmpty();
         sceneRenderer.Scene.Initialize();
         sceneRenderer.SkyboxScene?.Initialize();
 
         MeasureSceneBounds();
+        ConfigureRender();
 
-        sceneRenderer.Camera.SetViewportSize(options.PixelWidth, options.PixelHeight);
+        sceneRenderer.Postprocess.CustomExposure = Options.Request.Exposure;
+        sceneRenderer.Postprocess.ColorCorrectionEnabled = false;
+        sceneRenderer.Postprocess.DitheringEnabled = false;
+        sceneRenderer.Postprocess.BloomEnabled = false;
+    }
+
+    private void PrepareFramebuffers()
+    {
+        if (framebufferWidth == Options.PixelWidth && framebufferHeight == Options.PixelHeight)
+        {
+            return;
+        }
+
+        hdrFramebuffer?.Delete();
+        outputFramebuffer?.Delete();
+
+        framebufferWidth = Options.PixelWidth;
+        framebufferHeight = Options.PixelHeight;
+        ClientSize = new(framebufferWidth, framebufferHeight);
+        GL.Viewport(0, 0, framebufferWidth, framebufferHeight);
+
+        hdrFramebuffer = Framebuffer.Prepare(
+            "DotaOrthographicHDR",
+            framebufferWidth,
+            framebufferHeight,
+            Options.Request.MsaaSamples,
+            new(PixelInternalFormat.Rgba32f, PixelFormat.Rgba, PixelType.Float),
+            Framebuffer.DepthAttachmentFormat.Depth32FStencil8);
+        hdrFramebuffer.Initialize();
+        hdrFramebuffer.CheckStatus_ThrowIfIncomplete();
+
+        outputFramebuffer = Framebuffer.Prepare(
+            "DotaOrthographicOutput",
+            framebufferWidth,
+            framebufferHeight,
+            0,
+            new(PixelInternalFormat.Rgba8, PixelFormat.Rgba, PixelType.UnsignedByte),
+            null);
+        outputFramebuffer.Initialize();
+        outputFramebuffer.CheckStatus_ThrowIfIncomplete();
+
+        if (sceneRenderer is not null)
+        {
+            sceneRenderer.MainFramebuffer = hdrFramebuffer;
+        }
+    }
+
+    private void ConfigureRender()
+    {
+        if (sceneRenderer is null)
+        {
+            throw new InvalidOperationException("Scene renderer is unavailable.");
+        }
+
+        PrepareFramebuffers();
+
+        sceneRenderer.Camera.SetViewportSize(Options.PixelWidth, Options.PixelHeight);
         sceneRenderer.Camera.SetLocationPitchYaw(
-            new Vector3(0f, 0f, options.Request.CameraZ),
+            new Vector3(0f, 0f, Options.Request.CameraZ),
             -MathF.PI / 2f,
             MathF.PI / 2f);
         sceneRenderer.Camera.Roll = 0f;
         sceneRenderer.Camera.SetOrthographicProjection(
-            options.Left,
-            options.Right,
-            options.Bottom,
-            options.Top,
-            options.Request.NearPlane,
-            options.Request.FarPlane);
-
-        sceneRenderer.Postprocess.CustomExposure = options.Request.Exposure;
-        sceneRenderer.Postprocess.ColorCorrectionEnabled = false;
-        sceneRenderer.Postprocess.DitheringEnabled = false;
-        sceneRenderer.Postprocess.BloomEnabled = false;
+            Options.Left,
+            Options.Right,
+            Options.Bottom,
+            Options.Top,
+            Options.Request.NearPlane,
+            Options.Request.FarPlane);
 
         rendererContext.Logger.LogInformation(
-            "Orthographic bounds x=[{Left}, {Right}] y=[{Bottom}, {Top}], output={Width}x{Height}",
-            options.Left,
-            options.Right,
-            options.Bottom,
-            options.Top,
-            options.PixelWidth,
-            options.PixelHeight);
+            "Render {Index}/{Count}: bounds x=[{Left}, {Right}] y=[{Bottom}, {Top}], output={Width}x{Height}",
+            renderIndex + 1,
+            renderQueue.Count,
+            Options.Left,
+            Options.Right,
+            Options.Bottom,
+            Options.Top,
+            Options.PixelWidth,
+            Options.PixelHeight);
     }
 
     private void ExtractLandmarkEntities(WorldLoader loadedMap)
@@ -261,6 +343,24 @@ internal sealed class DotaOrthographicWindow : GameWindow
                     .Select(pair => $"{pair.Key}={pair.Value}")));
     }
 
+    private void FreezeHighestModelLods()
+    {
+        if (sceneRenderer is null)
+        {
+            return;
+        }
+
+        foreach (var model in sceneRenderer.Scene.AllNodes.OfType<ModelSceneNode>())
+        {
+            model.SetActiveLod(model.ActiveLod);
+            forcedHighestLodModelCount++;
+        }
+
+        rendererContext.Logger.LogInformation(
+            "Forced the highest populated LOD on {Count} model nodes",
+            forcedHighestLodModelCount);
+    }
+
     private void MeasureSceneBounds()
     {
         if (sceneRenderer is null)
@@ -292,9 +392,9 @@ internal sealed class DotaOrthographicWindow : GameWindow
     {
         base.OnResize(e);
 
-        if (e.Width != options.PixelWidth || e.Height != options.PixelHeight)
+        if (e.Width != Options.PixelWidth || e.Height != Options.PixelHeight)
         {
-            ClientSize = new(options.PixelWidth, options.PixelHeight);
+            ClientSize = new(Options.PixelWidth, Options.PixelHeight);
             return;
         }
 
@@ -327,16 +427,26 @@ internal sealed class DotaOrthographicWindow : GameWindow
         GL.Finish();
 
         renderedFrames++;
-        if (!captured && renderedFrames >= options.Request.WarmupFrames)
+        if (!captured && renderedFrames >= Options.Request.WarmupFrames)
         {
             captured = true;
             CaptureOutput();
-            Close();
+            if (renderIndex + 1 >= renderQueue.Count)
+            {
+                Close();
+                return;
+            }
+
+            renderIndex++;
+            renderedFrames = 0;
+            captured = false;
+            ConfigureRender();
         }
     }
 
     private unsafe void CaptureOutput()
     {
+        var options = Options;
         if (outputFramebuffer is null)
         {
             throw new InvalidOperationException("Output framebuffer is unavailable.");
@@ -452,6 +562,15 @@ internal sealed class DotaOrthographicWindow : GameWindow
                 warmupFrames = options.Request.WarmupFrames,
                 fixedTimestep = 0f,
             },
+            renderingQuality = new
+            {
+                maxTextureSize = options.Request.MaxTextureSize,
+                gpuMaxTextureSize,
+                forceHighestLod = options.Request.ForceHighestLod,
+                forcedHighestLodModelCount,
+                textureMinFilter = "LinearMipmapLinear",
+                textureMagFilter = "Linear",
+            },
             worldBounds = new
             {
                 left = options.Left,
@@ -483,6 +602,7 @@ internal sealed class DotaOrthographicWindow : GameWindow
                 pvsCullingEnabled = false,
                 occlusionCullingEnabled = false,
                 compactionEnabled = false,
+                frustumCullingEnabled = false,
             },
             landmarkEntities,
         };
@@ -505,6 +625,8 @@ internal sealed class DotaOrthographicWindow : GameWindow
     {
         if (disposing)
         {
+            outputFramebuffer?.Delete();
+            hdrFramebuffer?.Delete();
             sceneRenderer?.Dispose();
             rendererContext.Dispose();
             loggerFactory.Dispose();
@@ -516,12 +638,18 @@ internal sealed class DotaOrthographicWindow : GameWindow
 
 internal static class Program
 {
+    private static readonly JsonSerializerOptions BatchJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+    };
+
     private static int Main(string[] args)
     {
         try
         {
-            var request = ParseArguments(args);
-            var resolved = Resolve(request);
+            var requests = ParseArguments(args);
+            var resolved = requests.Select(Resolve).ToArray();
+            var first = resolved[0];
 
             var gameWindowSettings = new GameWindowSettings
             {
@@ -531,11 +659,11 @@ internal static class Program
             {
                 APIVersion = GLEnvironment.RequiredVersion,
                 Vsync = VSyncMode.Off,
-                ClientSize = new(resolved.PixelWidth, resolved.PixelHeight),
+                ClientSize = new(first.PixelWidth, first.PixelHeight),
                 WindowBorder = WindowBorder.Hidden,
                 WindowState = WindowState.Normal,
                 Title = "Dota Orthographic Render",
-                StartVisible = request.ShowWindow,
+                StartVisible = first.Request.ShowWindow,
                 Flags = ContextFlags.ForwardCompatible,
                 Profile = ContextProfile.Core,
             };
@@ -624,6 +752,10 @@ internal static class Program
         {
             throw new ArgumentOutOfRangeException(nameof(request), "MSAA samples must be positive.");
         }
+        if (request.MaxTextureSize <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(request), "Maximum texture size must be positive.");
+        }
 
         return new ResolvedRender(
             request,
@@ -636,10 +768,11 @@ internal static class Program
             top);
     }
 
-    private static RenderRequest ParseArguments(string[] args)
+    private static List<RenderRequest> ParseArguments(string[] args)
     {
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
         var showWindow = false;
+        var forceHighestLod = false;
 
         for (var index = 0; index < args.Length; index++)
         {
@@ -647,6 +780,11 @@ internal static class Program
             if (key == "--show-window")
             {
                 showWindow = true;
+                continue;
+            }
+            if (key == "--force-highest-lod")
+            {
+                forceHighestLod = true;
                 continue;
             }
             if (!key.StartsWith("--", StringComparison.Ordinal))
@@ -681,22 +819,109 @@ internal static class Program
         int IntOrDefault(string key, int defaultValue)
             => OptionalInt(key) ?? defaultValue;
 
-        return new RenderRequest(
-            Path.GetFullPath(Required("--vpk")),
-            Path.GetFullPath(Required("--gnv")),
-            Path.GetFullPath(Required("--output")),
-            OptionalInt("--pixel-width"),
-            OptionalInt("--pixel-height"),
-            OptionalFloat("--center-x"),
-            OptionalFloat("--center-y"),
-            OptionalFloat("--span-x"),
-            OptionalFloat("--span-y"),
-            FloatOrDefault("--camera-z", 16384f),
-            FloatOrDefault("--near", 1f),
-            FloatOrDefault("--far", 65536f),
-            IntOrDefault("--warmup-frames", 2),
-            FloatOrDefault("--exposure", 1f),
-            IntOrDefault("--msaa-samples", 1),
-            showWindow);
+        var vpkPath = Path.GetFullPath(Required("--vpk"));
+        var gridNavPath = Path.GetFullPath(Required("--gnv"));
+        var cameraZ = FloatOrDefault("--camera-z", 16384f);
+        var nearPlane = FloatOrDefault("--near", 1f);
+        var farPlane = FloatOrDefault("--far", 65536f);
+        var warmupFrames = IntOrDefault("--warmup-frames", 2);
+        var exposure = FloatOrDefault("--exposure", 1f);
+        var msaaSamples = IntOrDefault("--msaa-samples", 1);
+        var maxTextureSize = IntOrDefault("--max-texture-size", 1024);
+
+        RenderRequest CreateRequest(
+            string outputPath,
+            int? pixelWidth,
+            int? pixelHeight,
+            float? centerX,
+            float? centerY,
+            float? spanX,
+            float? spanY)
+            => new(
+                vpkPath,
+                gridNavPath,
+                Path.GetFullPath(outputPath),
+                pixelWidth,
+                pixelHeight,
+                centerX,
+                centerY,
+                spanX,
+                spanY,
+                cameraZ,
+                nearPlane,
+                farPlane,
+                warmupFrames,
+                exposure,
+                msaaSamples,
+                maxTextureSize,
+                forceHighestLod,
+                showWindow);
+
+        if (!values.TryGetValue("--batch-plan", out var batchPlanValue))
+        {
+            return
+            [
+                CreateRequest(
+                    Required("--output"),
+                    OptionalInt("--pixel-width"),
+                    OptionalInt("--pixel-height"),
+                    OptionalFloat("--center-x"),
+                    OptionalFloat("--center-y"),
+                    OptionalFloat("--span-x"),
+                    OptionalFloat("--span-y"))
+            ];
+        }
+
+        if (values.ContainsKey("--output")
+            || values.ContainsKey("--pixel-width")
+            || values.ContainsKey("--pixel-height")
+            || values.ContainsKey("--center-x")
+            || values.ContainsKey("--center-y")
+            || values.ContainsKey("--span-x")
+            || values.ContainsKey("--span-y"))
+        {
+            throw new ArgumentException(
+                "--batch-plan cannot be combined with single-render output, dimensions, center, or span arguments.");
+        }
+
+        var batchPlanPath = Path.GetFullPath(batchPlanValue);
+        var batch = JsonSerializer.Deserialize<BatchRenderDocument>(
+            File.ReadAllText(batchPlanPath),
+            BatchJsonOptions)
+            ?? throw new InvalidDataException("Batch render plan is empty.");
+        if (batch.SchemaVersion != "1.0.0")
+        {
+            throw new InvalidDataException($"Unsupported batch render schema: {batch.SchemaVersion}");
+        }
+        if (batch.Requests is null || batch.Requests.Count == 0)
+        {
+            throw new InvalidDataException("Batch render plan contains no requests.");
+        }
+
+        var batchDirectory = Path.GetDirectoryName(batchPlanPath)
+            ?? Directory.GetCurrentDirectory();
+        var seenOutputs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var requests = new List<RenderRequest>(batch.Requests.Count);
+        foreach (var entry in batch.Requests)
+        {
+            var outputPath = Path.IsPathRooted(entry.OutputPath)
+                ? Path.GetFullPath(entry.OutputPath)
+                : Path.GetFullPath(Path.Combine(batchDirectory, entry.OutputPath));
+            if (!seenOutputs.Add(outputPath))
+            {
+                throw new InvalidDataException($"Duplicate batch output: {outputPath}");
+            }
+
+            requests.Add(CreateRequest(
+                outputPath,
+                entry.PixelWidth,
+                entry.PixelHeight,
+                entry.CenterX,
+                entry.CenterY,
+                entry.SpanX,
+                entry.SpanY));
+        }
+
+        return requests;
     }
 }
